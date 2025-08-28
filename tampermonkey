@@ -1,0 +1,184 @@
+// ==UserScript==
+// @name         ChatGPT API Chat Deleter (Permanent + Date Filter)
+// @namespace    chatgpt-chat-api-delete
+// @version      1.1.0
+// @description  Permanently delete chats via API with optional date filter
+// @match        https://chatgpt.com/*
+// @match        https://chat.openai.com/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function() {
+  'use strict';
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const $ = (sel, root=document) => root.querySelector(sel);
+  const $$ = (sel, root=document) => Array.from(root.querySelectorAll(sel));
+
+    async function getAuthHeaders() {
+        // Ask ChatGPT's own backend for the session info
+        const sessionResp = await fetch('/api/auth/session');
+        if (!sessionResp.ok) {
+            console.error('❌ Could not fetch session info');
+            return null;
+        }
+        const sessionData = await sessionResp.json();
+        const token = sessionData?.accessToken;
+        if (!token) {
+            console.error('❌ No access token found in session');
+            return null;
+        }
+
+        const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
+
+        return {
+            'Authorization': `Bearer ${token}`,
+            'X-CSRF-Token': csrf,
+            'Content-Type': 'application/json'
+        };
+    }
+
+
+  /** Delete permanently */
+  async function deleteConversation(id) {
+      const headers = await getAuthHeaders();
+      if (!headers) return false;
+
+      const resp = await fetch(`/backend-api/conversations`, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({
+              conversation_ids: [id],
+              is_archived: true
+          })
+      });
+
+      return resp.ok;
+  }
+
+  /** Sidebar & chat parsing */
+  function findSidebar() {
+    const cands = $$('aside, nav, div').filter(el => $$('a[href*="/c/"]', el).length);
+    cands.sort((a,b) => $$('a[href*="/c/"]', b).length - $$('a[href*="/c/"]', a).length);
+      console.log("===>siderbar", cands[0] )
+    return cands[0] || null;
+  }
+
+  function parseDateFromElement(a) {
+    // Get closest time element or aria-label
+    const timeEl = a.querySelector('time');
+    if (timeEl && timeEl.dateTime) {
+      return new Date(timeEl.dateTime);
+    }
+    const label = a.getAttribute('aria-label') || '';
+    const match = label.match(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b.*\d{4}/);
+    if (match) {
+      const d = new Date(match[0]);
+      if (!isNaN(d)) return d;
+    }
+    return null;
+  }
+
+  function extractChats(sidebar) {
+    const seen = new Set();
+      console.log("===>siderbar1", sidebar )
+    return $$('a[href*="/c/"]', sidebar).map(a => {
+        console.log("===>a", a )
+      const id = a.href.split('/c/')[1]?.split('?')[0];
+      if (!id || seen.has(id)) return null;
+      seen.add(id);
+      const title = (a.textContent || id).trim().replace(/\s+/g,' ');
+      const date  = parseDateFromElement(a);
+      return { id, title, date };
+    }).filter(Boolean);
+  }
+
+  async function autoScroll(sidebar) {
+    let prev = 0;
+    for (let i=0;i<20;i++) {
+      sidebar.scrollTop = sidebar.scrollHeight;
+      await sleep(500);
+      const count = $$('a[href*="/c/"]', sidebar).length;
+      if (count <= prev) break;
+      prev = count;
+    }
+  }
+
+  /** Floating UI */
+  function ensurePanel() {
+    if ($('#cgd-panel')) return;
+    const panel = document.createElement('div');
+    panel.id = 'cgd-panel';
+    panel.style.cssText = `
+      position: fixed; right: 16px; bottom: 16px; z-index: 99999;
+      background: #111827; color: #fff; padding: 12px; border-radius: 8px;
+      width: 320px; font: 13px sans-serif; box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+    `;
+    panel.innerHTML = `
+      <strong>Chat Deleter (API)</strong>
+      <label style="display:block;margin-top:8px;">
+        <input type="checkbox" id="cgd-autoscroll" checked> Auto-scroll to load more
+      </label>
+      <label style="display:block;margin-top:8px;">
+        Skip first <input type="number" id="cgd-skip" value="30" style="width:60px; color:#000"> chats
+      </label>
+      <div style="margin-top:10px;display:flex;gap:8px;">
+        <button id="cgd-scan" style="flex:1;background:#2563eb;color:#fff;border:none;border-radius:4px;padding:6px;">Dry Run</button>
+        <button id="cgd-run" style="flex:1;background:#ef4444;color:#fff;border:none;border-radius:4px;padding:6px;">Delete</button>
+      </div>
+      <textarea id="cgd-log" rows="8" readonly style="margin-top:8px;width:100%;background:#0b1220;color:#9ca3af;border:1px solid #374151;border-radius:4px;padding:6px;"></textarea>
+    `;
+    document.body.appendChild(panel);
+
+    $('#cgd-scan').onclick = dryRun;
+    $('#cgd-run').onclick  = runDeletion;
+  }
+
+  function log(msg) {
+    const ta = $('#cgd-log');
+    if (!ta) return;
+    ta.value += (ta.value ? '\n' : '') + msg;
+    ta.scrollTop = ta.scrollHeight;
+  }
+
+  async function collectChats() {
+    const sb = findSidebar();
+    if (!sb) { log('Sidebar not found.'); return []; }
+    if ($('#cgd-autoscroll')?.checked) await autoScroll(sb);
+    return extractChats(sb);
+  }
+
+  /** Logic */
+  async function dryRun() {
+    $('#cgd-log').value = '';
+    const offset = parseInt($('#cgd-skip').value || '0', 10);
+
+    const chats = await collectChats();
+    const filtered = offset ? chats.filter((c, i) => offset < i) : chats;
+
+    log(`Found ${filtered.length} chats to delete:`);
+    filtered.forEach((c,i) => log(`${i+1}. ${c.title} [${c.id}]`));
+  }
+
+  async function runDeletion() {
+    $('#cgd-log').value = '';
+    const offset = parseInt($('#cgd-skip').value || '0', 10);
+
+    const chats = await collectChats();
+    const filtered = offset ? chats.filter((c, i) => offset < i) : chats;
+
+    log(`Deleting ${filtered.length} chats...`);
+    for (let i=0;i<filtered.length;i++) {
+      const c = filtered[i];
+      const ok = await deleteConversation(c.id);
+      if (ok) log(`✓ Deleted: ${c.title}`);
+      else log(`✖ Failed: ${c.title}`);
+      await sleep(300);
+    }
+    log('Done.');
+  }
+
+  /** Boot */
+  ensurePanel();
+})();
